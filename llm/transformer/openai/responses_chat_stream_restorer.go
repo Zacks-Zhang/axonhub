@@ -1,8 +1,11 @@
 package openai
 
 import (
+	"encoding/json"
+	"fmt"
 	"maps"
 	"sort"
+	"strings"
 
 	"github.com/looplj/axonhub/llm"
 	"github.com/looplj/axonhub/llm/streams"
@@ -15,6 +18,7 @@ type responsesChatToolChoiceState struct {
 	pending  map[int]llm.ToolCall
 	ready    map[int]llm.ToolCall
 	plain    map[int]struct{}
+	observed map[int]llm.ToolCall
 }
 
 type responsesChatToolStreamRestorer struct {
@@ -57,10 +61,11 @@ func (r *responsesChatToolStreamRestorer) choiceState(choiceIndex int) *response
 	state, ok := r.choices[choiceIndex]
 	if !ok {
 		state = &responsesChatToolChoiceState{
-			byIndex: map[int]responsesChatToolMapping{},
-			pending: map[int]llm.ToolCall{},
-			ready:   map[int]llm.ToolCall{},
-			plain:   map[int]struct{}{},
+			byIndex:  map[int]responsesChatToolMapping{},
+			pending:  map[int]llm.ToolCall{},
+			ready:    map[int]llm.ToolCall{},
+			plain:    map[int]struct{}{},
+			observed: map[int]llm.ToolCall{},
 		}
 		r.choices[choiceIndex] = state
 	}
@@ -97,41 +102,64 @@ type responsesChatToolFlushStream struct {
 	current      *llm.Response
 	flushed      bool
 	strictFinish bool
+	err          error
+	deferredDone *llm.Response
 }
 
 func (s *responsesChatToolFlushStream) Next() bool {
-	if len(s.buffer) > 0 {
-		s.popBuffered()
-		return true
-	}
-
-	if !s.inner.Next() {
-		s.current = nil
-		if s.inner.Err() == nil && s.syntheticFinishIfNeeded() {
+	for {
+		if len(s.buffer) > 0 {
 			s.popBuffered()
 			return true
 		}
-		if !s.strictFinish && !s.flushed && s.inner.Err() == nil {
-			s.flushed = true
-			s.buffer = s.restorer.flushBuffered()
-			if len(s.buffer) > 0 {
+		if s.err != nil {
+			s.current = nil
+			return false
+		}
+
+		if !s.inner.Next() {
+			s.current = nil
+			sourceErr := s.inner.Err()
+			if sourceErr != nil {
+				return false
+			}
+			if s.syntheticFinishIfNeeded() {
+				if s.deferredDone != nil {
+					s.buffer = append(s.buffer, s.deferredDone)
+					s.deferredDone = nil
+				}
 				s.popBuffered()
 				return true
 			}
+			if s.err != nil {
+				return false
+			}
+			if s.deferredDone != nil {
+				s.buffer = append(s.buffer, s.deferredDone)
+				s.deferredDone = nil
+				s.popBuffered()
+				return true
+			}
+			if !s.strictFinish && !s.flushed {
+				s.flushed = true
+				s.buffer = s.restorer.flushBuffered()
+				if len(s.buffer) > 0 {
+					s.popBuffered()
+					return true
+				}
+			}
+			return false
 		}
-		return false
-	}
 
-	// Insert flushed calls ahead of the [DONE] sentinel so downstream consumers
-	// that stop at a terminal event still observe them.
-	if current := s.inner.Current(); !s.flushed &&
-		(current == llm.DoneResponse || (current != nil && current.Object == "[DONE]")) {
-		if s.syntheticFinishIfNeeded() {
-			s.buffer = append(s.buffer, current)
-			s.popBuffered()
-			return true
+		current := s.inner.Current()
+		if s.deferredDone != nil {
+			continue
 		}
-		if !s.strictFinish {
+		if !s.flushed && (current == llm.DoneResponse || (current != nil && current.Object == "[DONE]")) {
+			if s.strictFinish {
+				s.deferredDone = current
+				continue
+			}
 			if flushed := s.restorer.flushBuffered(); len(flushed) > 0 {
 				s.flushed = true
 				s.buffer = append(flushed, current)
@@ -139,10 +167,10 @@ func (s *responsesChatToolFlushStream) Next() bool {
 				return true
 			}
 		}
-	}
 
-	s.current = s.inner.Current()
-	return true
+		s.current = current
+		return true
+	}
 }
 
 func (s *responsesChatToolFlushStream) popBuffered() {
@@ -158,14 +186,32 @@ func (s *responsesChatToolFlushStream) syntheticFinishIfNeeded() bool {
 	if len(choiceIndexes) == 0 {
 		return false
 	}
+	s.flushed = true
 
 	// A missing Chat finish marker is ambiguous, but several OpenAI-compatible
-	// providers omit it after a complete stream. Treat the stream as successful
-	// and release buffered calls before the synthetic terminal marker so they are
-	// not lost when downstream consumers stop at response.completed.
-	s.buffer = append(s.buffer, s.restorer.flushBuffered()...)
+	// providers omit it after a complete stream. Release only calls whose
+	// identity and arguments are demonstrably complete; otherwise surface an
+	// incomplete stream instead of turning a truncated call into a successful
+	// response.
+	flushed, err := s.restorer.flushBufferedIfComplete(choiceIndexes)
+	if err != nil {
+		s.err = err
+		return false
+	}
+	flushedChoices := make(map[int]bool, len(flushed))
+	for _, response := range flushed {
+		for _, choice := range response.Choices {
+			if choice.Delta != nil && len(choice.Delta.ToolCalls) > 0 {
+				flushedChoices[choice.Index] = true
+			}
+		}
+	}
+	s.buffer = append(s.buffer, flushed...)
 	for _, choiceIndex := range choiceIndexes {
 		finishReason := "stop"
+		if flushedChoices[choiceIndex] || s.restorer.choiceHasToolCalls(choiceIndex) {
+			finishReason = "tool_calls"
+		}
 		s.buffer = append(s.buffer, &llm.Response{
 			Object: "chat.completion.chunk",
 			Choices: []llm.Choice{{
@@ -173,13 +219,17 @@ func (s *responsesChatToolFlushStream) syntheticFinishIfNeeded() bool {
 			}},
 		})
 	}
-	s.flushed = true
 	return true
 }
 
 func (s *responsesChatToolFlushStream) Current() *llm.Response { return s.current }
 
-func (s *responsesChatToolFlushStream) Err() error { return s.inner.Err() }
+func (s *responsesChatToolFlushStream) Err() error {
+	if s.err != nil {
+		return s.err
+	}
+	return s.inner.Err()
+}
 
 func (s *responsesChatToolFlushStream) Close() error { return s.inner.Close() }
 
@@ -190,9 +240,19 @@ func (r *responsesChatToolStreamRestorer) restore(response *llm.Response) {
 		return
 	}
 	for i := range response.Choices {
-		state := r.choiceState(response.Choices[i].Index)
+		choice := &response.Choices[i]
+		state := r.choiceState(choice.Index)
 		if response.Choices[i].FinishReason != nil {
 			state.finished = true
+		}
+		message := choice.Delta
+		if message == nil {
+			message = choice.Message
+		}
+		if message != nil {
+			for _, call := range message.ToolCalls {
+				state.observeCall(call)
+			}
 		}
 	}
 	if len(r.mappings) == 0 && len(r.catalog) == 0 {
@@ -304,6 +364,77 @@ func (r *responsesChatToolStreamRestorer) restore(response *llm.Response) {
 	}
 }
 
+// flushBufferedIfComplete validates calls observed for choices that are about
+// to receive a synthetic finish, then releases any still-buffered fragments. A
+// clean EOF is not enough to prove that a tool call was complete: function
+// arguments and tool-search arguments must be valid JSON, and a tool name
+// cannot still be a prefix of a declared name.
+func (r *responsesChatToolStreamRestorer) flushBufferedIfComplete(choiceIndexes []int) ([]*llm.Response, error) {
+	if err := r.validateObservedCalls(choiceIndexes); err != nil {
+		return nil, err
+	}
+	return r.flushBuffered(), nil
+}
+
+func (r *responsesChatToolStreamRestorer) validateObservedCalls(choiceIndexes []int) error {
+	for _, choiceIndex := range choiceIndexes {
+		state, ok := r.choices[choiceIndex]
+		if !ok {
+			continue
+		}
+		indexes := make([]int, 0, len(state.observed))
+		for index := range state.observed {
+			indexes = append(indexes, index)
+		}
+		sort.Ints(indexes)
+
+		for _, index := range indexes {
+			if err := r.validateObservedCall(state.observed[index]); err != nil {
+				return fmt.Errorf("%w: choice %d tool call %d: %v", llm.ErrStreamIncomplete, choiceIndex, index, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (r *responsesChatToolStreamRestorer) validateObservedCall(call llm.ToolCall) error {
+	if call.ResponseCustomToolCall != nil {
+		if strings.TrimSpace(call.ResponseCustomToolCall.Name) == "" {
+			return fmt.Errorf("custom tool name is missing")
+		}
+		return nil
+	}
+	if call.ResponseToolSearchCall != nil {
+		if !json.Valid([]byte(call.ResponseToolSearchCall.Arguments)) {
+			return fmt.Errorf("tool search arguments are not complete JSON")
+		}
+		return nil
+	}
+
+	name := strings.TrimSpace(call.Function.Name)
+	if name == "" {
+		return fmt.Errorf("function name is missing")
+	}
+	mapping, mapped := resolveResponsesChatToolMapping(r.mappings, name)
+	if mapped && !mapping.HistoryOnly && mapping.Kind == responsesChatToolCustom {
+		// Custom tool input is freeform text, not function arguments JSON. The
+		// adapter asks the model to wrap it as {"input":"..."}; when that wrapper
+		// is present but malformed, the upstream stream stopped mid-payload and
+		// the call must not be reported as a successful completion.
+		if _, warn := responsesapi.UnwrapChatCustomInput(call.Function.Arguments); warn != "" {
+			return fmt.Errorf("custom tool input is incomplete: %s", warn)
+		}
+		return nil
+	}
+	if !mapped && !r.isKnownName(name) && r.isPotentialKnownName(name) {
+		return fmt.Errorf("function name %q is truncated", name)
+	}
+	if !json.Valid([]byte(call.Function.Arguments)) {
+		return fmt.Errorf("function arguments are not complete JSON")
+	}
+	return nil
+}
+
 // flushBuffered releases every call still held when the upstream stream ends
 // without a finish chunk that would normally release it. Providers that omit
 // finish_reason (or emit [DONE] in its place) would otherwise silently lose
@@ -379,6 +510,11 @@ func (r *responsesChatToolStreamRestorer) unfinishedChoiceIndexes() []int {
 	return choiceIndexes
 }
 
+func (r *responsesChatToolStreamRestorer) choiceHasToolCalls(choiceIndex int) bool {
+	state, ok := r.choices[choiceIndex]
+	return ok && len(state.observed) > 0
+}
+
 // releaseReady starts observed calls in ascending index order. A provider that
 // first introduces a lower index after a higher index was already released
 // cannot be reordered without buffering every tool call until stream finish.
@@ -429,6 +565,46 @@ func (r *responsesChatToolStreamRestorer) isPotentialKnownName(name string) bool
 		}
 	}
 	return current.hasLongerName()
+}
+
+// observeCall accumulates Chat fragments for final completeness validation.
+// Calls may be released to the client before the stream ends, so the buffered
+// maps alone cannot prove that every call in the response was complete.
+func (state *responsesChatToolChoiceState) observeCall(call llm.ToolCall) {
+	previous, ok := state.observed[call.Index]
+	if !ok {
+		state.observed[call.Index] = call
+		return
+	}
+
+	if call.ID != "" {
+		previous.ID = call.ID
+	}
+	if call.Type != "" {
+		previous.Type = call.Type
+	}
+	switch {
+	case call.Function.Name == "":
+	case previous.Function.Name == "":
+		previous.Function.Name = call.Function.Name
+	case call.Function.Name == previous.Function.Name:
+	case strings.HasPrefix(call.Function.Name, previous.Function.Name):
+		previous.Function.Name = call.Function.Name
+	case strings.HasPrefix(previous.Function.Name, call.Function.Name):
+	default:
+		previous.Function.Name += call.Function.Name
+	}
+	previous.Function.Arguments += call.Function.Arguments
+	if call.Function.Namespace != "" {
+		previous.Function.Namespace = call.Function.Namespace
+	}
+	if len(call.TransformerMetadata) > 0 {
+		if previous.TransformerMetadata == nil {
+			previous.TransformerMetadata = map[string]any{}
+		}
+		maps.Copy(previous.TransformerMetadata, call.TransformerMetadata)
+	}
+	state.observed[call.Index] = previous
 }
 
 // mergeResponsesChatToolCallFragments accumulates identity, name, and arguments deltas.

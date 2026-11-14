@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/samber/lo"
@@ -163,4 +164,278 @@ func TestResponsesChatToolFlushStream_SyntheticFinishCoversOnlyUnfinishedChoices
 	require.NoError(t, stream.Err())
 	require.True(t, sawDone)
 	require.Equal(t, []int{0, 2}, unfinishedIndexes)
+}
+
+func TestResponsesChatToolFlushStream_MissingFinishUsesToolCallsFinish(t *testing.T) {
+	restorer := newResponsesChatToolStreamRestorer(nil, []string{"write_file"})
+	callChunk := &llm.Response{Choices: []llm.Choice{{
+		Index: 0,
+		Delta: &llm.Message{ToolCalls: []llm.ToolCall{{
+			ID: "call_write", Index: 0, Type: llm.ToolTypeFunction,
+			Function: llm.FunctionCall{Name: "write_file", Arguments: `{"path":"report.md"}`},
+		}}},
+	}}}
+	restorer.restore(callChunk)
+
+	stream := &responsesChatToolFlushStream{
+		inner:        stableResponsesChatStream(callChunk, llm.DoneResponse),
+		restorer:     restorer,
+		strictFinish: true,
+	}
+
+	var responses []*llm.Response
+	for stream.Next() {
+		responses = append(responses, stream.Current())
+	}
+	require.NoError(t, stream.Err())
+	require.Len(t, responses, 3)
+
+	calls := responses[0].Choices[0].Delta.ToolCalls
+	require.Len(t, calls, 1)
+	require.Equal(t, "call_write", calls[0].ID)
+	require.Equal(t, `{"path":"report.md"}`, calls[0].Function.Arguments)
+	require.Equal(t, "tool_calls", lo.FromPtr(responses[1].Choices[0].FinishReason))
+	require.Same(t, llm.DoneResponse, responses[2])
+}
+
+func TestResponsesChatToolFlushStream_MissingFinishAcceptsExactToolNameThatPrefixesAnother(t *testing.T) {
+	restorer := newResponsesChatToolStreamRestorer(nil, []string{"Task", "TaskOutput"})
+	callChunk := &llm.Response{Choices: []llm.Choice{{
+		Index: 0,
+		Delta: &llm.Message{ToolCalls: []llm.ToolCall{{
+			ID: "call_task", Index: 0, Type: llm.ToolTypeFunction,
+			Function: llm.FunctionCall{Name: "Task", Arguments: `{"prompt":"inspect files"}`},
+		}}},
+	}}}
+	restorer.restore(callChunk)
+
+	stream := &responsesChatToolFlushStream{
+		inner:        stableResponsesChatStream(callChunk, llm.DoneResponse),
+		restorer:     restorer,
+		strictFinish: true,
+	}
+
+	var responses []*llm.Response
+	for stream.Next() {
+		responses = append(responses, stream.Current())
+	}
+	require.NoError(t, stream.Err())
+
+	var calls []llm.ToolCall
+	var finishReason *string
+	for _, response := range responses {
+		for _, choice := range response.Choices {
+			calls = append(calls, choice.Delta.ToolCalls...)
+			if choice.FinishReason != nil {
+				finishReason = choice.FinishReason
+			}
+		}
+	}
+	require.Len(t, calls, 1)
+	require.Equal(t, "Task", calls[0].Function.Name)
+	require.Equal(t, `{"prompt":"inspect files"}`, calls[0].Function.Arguments)
+	require.Equal(t, "tool_calls", lo.FromPtr(finishReason))
+	require.Same(t, llm.DoneResponse, responses[len(responses)-1])
+}
+
+func TestResponsesChatToolFlushStream_MissingFinishCompletesCustomCall(t *testing.T) {
+	restorer := newResponsesChatToolStreamRestorer(map[string]responsesChatToolMapping{
+		"functions__exec": {
+			Kind: responsesChatToolCustom, ChatName: "functions__exec", Name: "exec", Namespace: "functions",
+		},
+	})
+	callChunk := &llm.Response{Choices: []llm.Choice{{
+		Index: 0,
+		Delta: &llm.Message{ToolCalls: []llm.ToolCall{{
+			ID: "call_exec", Index: 0, Type: llm.ToolTypeFunction,
+			Function: llm.FunctionCall{Name: "functions__exec", Arguments: "printf 'hello'"},
+		}}},
+	}}}
+	restorer.restore(callChunk)
+
+	stream := &responsesChatToolFlushStream{
+		inner:        stableResponsesChatStream(callChunk, llm.DoneResponse),
+		restorer:     restorer,
+		strictFinish: true,
+	}
+
+	var responses []*llm.Response
+	for stream.Next() {
+		responses = append(responses, stream.Current())
+	}
+	require.NoError(t, stream.Err())
+	require.Len(t, responses, 3)
+
+	calls := responses[0].Choices[0].Delta.ToolCalls
+	require.Len(t, calls, 1)
+	require.NotNil(t, calls[0].ResponseCustomToolCall)
+	require.Equal(t, "exec", calls[0].ResponseCustomToolCall.Name)
+	require.Equal(t, "functions", calls[0].ResponseCustomToolCall.Namespace)
+	require.Equal(t, "printf 'hello'", calls[0].ResponseCustomToolCall.Input)
+	require.Equal(t, "tool_calls", lo.FromPtr(responses[1].Choices[0].FinishReason))
+}
+
+func TestResponsesChatToolFlushStream_MissingFinishRejectsIncompleteCustomCall(t *testing.T) {
+	for _, arguments := range []string{`{"input":"const p=`, `{}`} {
+		t.Run(arguments, func(t *testing.T) {
+			restorer := newResponsesChatToolStreamRestorer(map[string]responsesChatToolMapping{
+				"functions__exec": {
+					Kind: responsesChatToolCustom, ChatName: "functions__exec", Name: "exec", Namespace: "functions",
+				},
+			})
+			restorer.restore(&llm.Response{Choices: []llm.Choice{{
+				Index: 0,
+				Delta: &llm.Message{ToolCalls: []llm.ToolCall{{
+					ID: "call_exec", Index: 0, Type: llm.ToolTypeFunction,
+					Function: llm.FunctionCall{Name: "functions__exec", Arguments: arguments},
+				}}},
+			}}})
+
+			stream := &responsesChatToolFlushStream{
+				inner:        stableResponsesChatStream(llm.DoneResponse),
+				restorer:     restorer,
+				strictFinish: true,
+			}
+			for stream.Next() {
+				require.Nil(t, stream.Current().Choices[0].FinishReason)
+			}
+			require.ErrorIs(t, stream.Err(), llm.ErrStreamIncomplete)
+		})
+	}
+}
+
+func TestResponsesChatToolFlushStream_MissingFinishRejectsIncompleteCalls(t *testing.T) {
+	tests := []struct {
+		name string
+		call llm.ToolCall
+	}{
+		{
+			name: "truncated arguments",
+			call: llm.ToolCall{
+				ID: "call_truncated", Index: 0, Type: llm.ToolTypeFunction,
+				Function: llm.FunctionCall{Name: "write_file", Arguments: `{"path":`},
+			},
+		},
+		{
+			name: "missing arguments",
+			call: llm.ToolCall{
+				ID: "call_empty", Index: 0, Type: llm.ToolTypeFunction,
+				Function: llm.FunctionCall{Name: "write_file"},
+			},
+		},
+		{
+			name: "truncated name",
+			call: llm.ToolCall{
+				ID: "call_name", Index: 0, Type: llm.ToolTypeFunction,
+				Function: llm.FunctionCall{Name: "write_f", Arguments: `{"path":"report.md"}`},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restorer := newResponsesChatToolStreamRestorer(nil, []string{"write_file"})
+			restorer.restore(&llm.Response{Choices: []llm.Choice{{
+				Index: 0,
+				Delta: &llm.Message{ToolCalls: []llm.ToolCall{tt.call}},
+			}}})
+
+			stream := &responsesChatToolFlushStream{
+				inner:        stableResponsesChatStream(),
+				restorer:     restorer,
+				strictFinish: true,
+			}
+			require.False(t, stream.Next())
+			require.ErrorIs(t, stream.Err(), llm.ErrStreamIncomplete)
+		})
+	}
+}
+
+func TestResponsesChatToolFlushStream_DoesNotSynthesizeFinishAfterSourceError(t *testing.T) {
+	restorer := newResponsesChatToolStreamRestorer(nil, []string{"write_file"})
+	restorer.restore(&llm.Response{Choices: []llm.Choice{{
+		Index: 0,
+		Delta: &llm.Message{ToolCalls: []llm.ToolCall{{
+			ID: "call_write", Index: 0, Type: llm.ToolTypeFunction,
+			Function: llm.FunctionCall{Name: "write_file", Arguments: `{"path":"report.md"}`},
+		}}},
+	}}})
+	sourceErr := errors.New("upstream read failed")
+	stream := &responsesChatToolFlushStream{
+		inner:        failedResponsesChatStream{err: sourceErr},
+		restorer:     restorer,
+		strictFinish: true,
+	}
+
+	require.False(t, stream.Next())
+	require.ErrorIs(t, stream.Err(), sourceErr)
+}
+
+func TestResponsesChatToolFlushStream_DoesNotSynthesizeFinishWhenDonePrecedesSourceError(t *testing.T) {
+	restorer := newResponsesChatToolStreamRestorer(nil, []string{"write_file"})
+	callChunk := &llm.Response{Choices: []llm.Choice{{
+		Index: 0,
+		Delta: &llm.Message{ToolCalls: []llm.ToolCall{{
+			ID: "call_write", Index: 0, Type: llm.ToolTypeFunction,
+			Function: llm.FunctionCall{Name: "write_file", Arguments: `{"path":"report.md"}`},
+		}}},
+	}}}
+	restorer.restore(callChunk)
+
+	sourceErr := errors.New("upstream read failed after done")
+	stream := &responsesChatToolFlushStream{
+		inner: &responsesChatStreamWithError{
+			items: []*llm.Response{callChunk, llm.DoneResponse},
+			err:   sourceErr,
+		},
+		restorer:     restorer,
+		strictFinish: true,
+	}
+
+	var responses []*llm.Response
+	for stream.Next() {
+		responses = append(responses, stream.Current())
+	}
+	require.ErrorIs(t, stream.Err(), sourceErr)
+	require.Equal(t, []*llm.Response{callChunk}, responses)
+}
+
+func stableResponsesChatStream(responses ...*llm.Response) streams.Stream[*llm.Response] {
+	return streams.MapErr(streams.SliceStream(responses), func(response *llm.Response) (*llm.Response, error) {
+		return response, nil
+	})
+}
+
+type failedResponsesChatStream struct {
+	err error
+}
+
+func (s failedResponsesChatStream) Next() bool             { return false }
+func (s failedResponsesChatStream) Current() *llm.Response { return nil }
+func (s failedResponsesChatStream) Err() error             { return s.err }
+func (s failedResponsesChatStream) Close() error           { return nil }
+
+type responsesChatStreamWithError struct {
+	items []*llm.Response
+	index int
+	err   error
+}
+
+func (s *responsesChatStreamWithError) Next() bool {
+	if s.index >= len(s.items) {
+		return false
+	}
+	s.index++
+	return true
+}
+
+func (s *responsesChatStreamWithError) Current() *llm.Response {
+	if s.index == 0 {
+		return nil
+	}
+	return s.items[s.index-1]
+}
+
+func (s *responsesChatStreamWithError) Err() error { return s.err }
+func (s *responsesChatStreamWithError) Close() error {
+	return nil
 }

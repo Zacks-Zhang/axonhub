@@ -1463,6 +1463,161 @@ func TestResponsesToChatStream_NamespaceCustomMissingFinishCompletesBufferedCall
 	require.Equal(t, "ls -la", *customDone.Input)
 }
 
+func TestResponsesToChatStream_MissingFinishCompletesFunctionCall(t *testing.T) {
+	events, streamErr := simulateResponsesChatStream(t, `{
+		"model":"gpt-5.5","stream":true,"input":"write report","tools":[{
+			"type":"function","name":"write_file","parameters":{"type":"object"}
+		}]
+	}`, []map[string]any{
+		responsesChatToolDelta(map[string]any{
+			"index": 0, "id": "call_write_missing_finish", "type": "function",
+			"function": map[string]any{"name": "write_file", "arguments": `{"path":"report.md"}`},
+		}),
+	})
+	require.NoError(t, streamErr)
+
+	var functionDone *responsesapi.Item
+	completed := 0
+	for i := range events {
+		switch events[i].Type {
+		case responsesapi.StreamEventTypeOutputItemDone:
+			if events[i].Item != nil && events[i].Item.Type == "function_call" {
+				item := *events[i].Item
+				functionDone = &item
+			}
+		case responsesapi.StreamEventTypeResponseCompleted:
+			completed++
+		case responsesapi.StreamEventTypeResponseFailed:
+			t.Fatalf("complete buffered function call must not fail the stream")
+		}
+	}
+	require.Equal(t, 1, completed)
+	require.NotNil(t, functionDone)
+	require.Equal(t, "write_file", functionDone.Name)
+	require.Equal(t, `{"path":"report.md"}`, functionDone.Arguments)
+}
+
+func TestResponsesToChatStream_ReasoningThenMissingFinishCompletesPrefixedToolCall(t *testing.T) {
+	events, streamErr := simulateResponsesChatStream(t, `{
+		"model":"kimi-k3.1-pro","stream":true,"input":"inspect the repository","tools":[
+			{"type":"function","name":"Task","parameters":{"type":"object"}},
+			{"type":"function","name":"TaskOutput","parameters":{"type":"object"}}
+		]
+	}`, []map[string]any{
+		{"index": 0, "delta": map[string]any{"role": "assistant", "reasoning_content": "I need to inspect the files."}},
+		responsesChatToolDelta(map[string]any{
+			"index": 0, "id": "call_task", "type": "function",
+			"function": map[string]any{"name": "Task", "arguments": `{"prompt":"inspect files"}`},
+		}),
+	})
+	require.NoError(t, streamErr)
+
+	var functionDone *responsesapi.Item
+	completed := 0
+	for i := range events {
+		switch events[i].Type {
+		case responsesapi.StreamEventTypeOutputItemDone:
+			if events[i].Item != nil && events[i].Item.Type == "function_call" {
+				item := *events[i].Item
+				functionDone = &item
+			}
+		case responsesapi.StreamEventTypeResponseCompleted:
+			completed++
+		case responsesapi.StreamEventTypeResponseIncomplete, responsesapi.StreamEventTypeResponseFailed:
+			t.Fatalf("complete buffered tool call must complete the stream, got %s", events[i].Type)
+		}
+	}
+	require.Equal(t, 1, completed)
+	require.NotNil(t, functionDone)
+	require.Equal(t, "Task", functionDone.Name)
+	require.Equal(t, `{"prompt":"inspect files"}`, functionDone.Arguments)
+}
+
+func TestResponsesToChatStream_MissingFinishRejectsIncompleteFunctionCall(t *testing.T) {
+	events, streamErr := simulateResponsesChatStream(t, `{
+		"model":"gpt-5.5","stream":true,"input":"write report","tools":[{
+			"type":"function","name":"write_file","parameters":{"type":"object"}
+		}]
+	}`, []map[string]any{
+		responsesChatToolDelta(map[string]any{
+			"index": 0, "id": "call_write_truncated", "type": "function",
+			"function": map[string]any{"name": "write_file", "arguments": `{"path":`},
+		}),
+		responsesChatToolDelta(map[string]any{
+			"index":    0,
+			"function": map[string]any{"arguments": `"report.md"`},
+		}),
+	})
+	require.NoError(t, streamErr)
+
+	var failed *responsesapi.StreamEvent
+	completed := 0
+	outputDone := 0
+	for i := range events {
+		switch events[i].Type {
+		case responsesapi.StreamEventTypeResponseFailed:
+			event := events[i]
+			failed = &event
+		case responsesapi.StreamEventTypeResponseCompleted:
+			completed++
+		case responsesapi.StreamEventTypeOutputItemDone:
+			outputDone++
+		}
+	}
+	require.Zero(t, completed, "truncated tool arguments must not complete successfully")
+	require.Zero(t, outputDone, "truncated tool call must not be emitted as a completed item")
+	require.NotNil(t, failed)
+	require.NotNil(t, failed.Response)
+	require.NotNil(t, failed.Response.Error)
+	require.Equal(t, "incomplete_stream", failed.Response.Error.Code)
+}
+
+func TestResponsesToChatStream_MissingFinishRejectsIncompleteCustomCall(t *testing.T) {
+	events, streamErr := simulateResponsesChatStream(t, `{
+		"model":"Kimi-K3.1-Pro","stream":true,"input":"inspect the repository","tools":[{
+			"type":"namespace","name":"functions","tools":[
+				{"type":"custom","name":"exec","description":"Run JavaScript to orchestrate tool calls"}
+			]
+		}]
+	}`, []map[string]any{
+		{"index": 0, "delta": map[string]any{"role": "assistant", "reasoning_content": "I need inspect the files."}},
+		responsesChatToolDelta(map[string]any{
+			"index": 0, "id": "exec_partial", "type": "function",
+			"function": map[string]any{"name": "functions__exec", "arguments": ""},
+		}),
+		responsesChatToolDelta(map[string]any{
+			"index": 0, "function": map[string]any{"arguments": `{"input":"const p=`},
+		}),
+		responsesChatToolDelta(map[string]any{
+			"index": 0, "function": map[string]any{"arguments": `await tools.exec_command({cmd:"ls"})`},
+		}),
+	})
+	require.NoError(t, streamErr)
+
+	var failed *responsesapi.StreamEvent
+	completed := 0
+	customDone := 0
+	for i := range events {
+		switch events[i].Type {
+		case responsesapi.StreamEventTypeResponseFailed:
+			event := events[i]
+			failed = &event
+		case responsesapi.StreamEventTypeResponseCompleted:
+			completed++
+		case responsesapi.StreamEventTypeOutputItemDone:
+			if events[i].Item != nil && events[i].Item.Type == "custom_tool_call" {
+				customDone++
+			}
+		}
+	}
+	require.Zero(t, completed, "truncated custom tool input must not complete successfully")
+	require.Zero(t, customDone, "truncated custom tool call must not be emitted as a completed item")
+	require.NotNil(t, failed)
+	require.NotNil(t, failed.Response)
+	require.NotNil(t, failed.Response.Error)
+	require.Equal(t, "incomplete_stream", failed.Response.Error.Code)
+}
+
 func TestResponsesToChatStream_StrictFinishAppliesWithoutTools(t *testing.T) {
 	tests := []struct {
 		name         string
