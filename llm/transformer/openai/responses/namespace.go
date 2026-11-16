@@ -42,15 +42,15 @@ func flattenRequestFunctionNames(src *llm.Request) (*llm.Request, error) {
 		if namespace != "" && name == "" {
 			return "", fmt.Errorf("%w: namespace function name is empty", transformer.ErrInvalidRequest)
 		}
-	flat := flatFunctionName(namespace, name)
-	identity := functionIdentity{namespace: namespace, name: name}
-	if previous, exists := identities[flat]; exists && previous != identity {
-		return "", fmt.Errorf("%w: namespace tool flat name %q conflicts with another function", transformer.ErrInvalidRequest, flat)
+		flat := flatFunctionName(namespace, name)
+		identity := functionIdentity{namespace: namespace, name: name}
+		if previous, exists := identities[flat]; exists && previous != identity {
+			return "", fmt.Errorf("%w: namespace tool flat name %q conflicts with another function", transformer.ErrInvalidRequest, flat)
+		}
+		identities[flat] = identity
+		return flat, nil
 	}
-	identities[flat] = identity
-	return flat, nil
-	}
-	declared := make(map[string]llm.Tool)
+	declared := make(map[string][]llm.Tool)
 	for i := range req.Tools {
 		tool := &req.Tools[i]
 		if tool.Type != llm.ToolTypeFunction {
@@ -60,16 +60,19 @@ func flattenRequestFunctionNames(src *llm.Request) (*llm.Request, error) {
 		if err != nil {
 			return nil, err
 		}
-		// Exact duplicate plain declarations are invalid input. Client-tool twins
-		// and flat-name collisions between different identities pass through: the
-		// Responses-to-Chat adapter renames or strictly reports them outbound.
-		if previous, duplicate := declared[flat]; duplicate &&
-			previous.Function.Namespace == tool.Function.Namespace &&
-			previous.Function.Name == tool.Function.Name &&
-			previous.ResponsesSourceType == "" && tool.ResponsesSourceType == "" {
-			return nil, fmt.Errorf("%w: duplicate function tool name %q", transformer.ErrInvalidRequest, flat)
+		// Reject exact duplicates from the same raw declaration. The same tool may
+		// legitimately appear at both the top level and in additional_tools or a
+		// tool_search_output; those instances retain distinct raw identities for
+		// same-protocol replay, and downstream codecs reconcile their definitions.
+		for _, previous := range declared[flat] {
+			if previous.Function.Namespace == tool.Function.Namespace &&
+				previous.Function.Name == tool.Function.Name &&
+				previous.ResponsesSourceType == "" && tool.ResponsesSourceType == "" &&
+				previous.ResponsesRawID == tool.ResponsesRawID {
+				return nil, fmt.Errorf("%w: duplicate function tool name %q", transformer.ErrInvalidRequest, flat)
+			}
 		}
-		declared[flat] = *tool
+		declared[flat] = append(declared[flat], *tool)
 		tool.Function.Name = flat
 	}
 	for i := range req.Messages {

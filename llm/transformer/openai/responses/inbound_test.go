@@ -104,6 +104,69 @@ func TestInboundTransformer_RejectsDuplicateTopLevelNamespaces(t *testing.T) {
 	require.ErrorContains(t, err, `duplicate_namespace: namespace "functions" appears in multiple tool declarations`)
 }
 
+func TestInboundTransformer_RejectsDuplicateTopLevelFunctionTools(t *testing.T) {
+	transformer := NewInboundTransformer()
+	request, err := transformer.TransformRequest(context.Background(), &httpclient.Request{Body: []byte(`{
+		"model":"gpt-5.5",
+		"input":"use tools",
+		"tools":[
+			{"type":"function","name":"lookup","parameters":{"type":"object"}},
+			{"type":"function","name":"lookup","parameters":{"type":"object"}}
+		]
+	}`)})
+	require.Nil(t, request)
+	require.ErrorContains(t, err, `duplicate function tool name "lookup"`)
+}
+
+func TestInboundTransformer_AcceptsEquivalentToolFromDistinctResponsesSources(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		inputItems string
+		origin     string
+	}{
+		{
+			name: "tool search output",
+			inputItems: `{"type":"tool_search_call","execution":"client","call_id":"call_search","arguments":{"query":"agents"}},
+				{"type":"tool_search_output","execution":"client","call_id":"call_search","tools":[
+					{"type":"namespace","name":"multi_agent_v1","tools":[
+						{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"message":{"type":"string"}}}}
+					]}
+				]},`,
+			origin: "tool_search_output",
+		},
+		{
+			name: "additional tools",
+			inputItems: `{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"multi_agent_v1","tools":[
+					{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"message":{"type":"string"}}}}
+				]}
+			]},`,
+			origin: "additional_tools",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			transformer := NewInboundTransformer()
+			request, err := transformer.TransformRequest(context.Background(), &httpclient.Request{Body: []byte(`{
+				"model":"gpt-5.5",
+				"input":[` + tt.inputItems + `
+					{"type":"message","role":"user","content":"continue"}
+				],
+				"tools":[{"type":"namespace","name":"multi_agent_v1","tools":[
+					{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"message":{"type":"string"}}}}
+				]}]
+			}`)})
+			require.NoError(t, err)
+			require.Len(t, request.Tools, 2)
+			require.Equal(t, "multi_agent_v1__send_input", request.Tools[0].Function.Name)
+			require.Equal(t, "multi_agent_v1__send_input", request.Tools[1].Function.Name)
+			require.NotEmpty(t, request.Tools[0].ResponsesRawID)
+			require.NotEmpty(t, request.Tools[1].ResponsesRawID)
+			require.NotEqual(t, request.Tools[0].ResponsesRawID, request.Tools[1].ResponsesRawID)
+			require.Equal(t, tt.origin, request.Tools[1].ResponsesOrigin)
+		})
+	}
+}
+
 func TestInboundTransformer_EncodesEmptyToolSearchOutputAsArray(t *testing.T) {
 	transformer := NewInboundTransformer()
 	request, err := transformer.TransformRequest(context.Background(), &httpclient.Request{Body: []byte(`{

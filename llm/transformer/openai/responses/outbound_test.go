@@ -444,6 +444,59 @@ func TestOutboundTransformer_TransformRequest_ReplaysNamespaceTool(t *testing.T)
 	require.Equal(t, "get_weather", functionTool["name"])
 }
 
+func TestOutboundTransformer_TransformRequest_ReplaysEquivalentNamespaceAcrossResponsesSources(t *testing.T) {
+	inbound := NewInboundTransformer()
+	inboundReq := &httpclient.Request{Body: []byte(`{
+		"model": "gpt-4o",
+		"input": [
+			{"type":"tool_search_call","execution":"client","call_id":"call_search","arguments":{"query":"agents"}},
+			{"type":"tool_search_output","execution":"client","call_id":"call_search","tools":[
+				{"type":"namespace","name":"multi_agent_v1","tools":[
+					{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"message":{"type":"string"}}}}
+				]}
+			]},
+			{"type":"message","role":"user","content":[{"type":"input_text","text":"continue"}]}
+		],
+		"tools":[{"type":"namespace","name":"multi_agent_v1","tools":[
+			{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"message":{"type":"string"}}}}
+		]}]
+	}`)}
+
+	llmReq, err := inbound.TransformRequest(context.Background(), inboundReq)
+	require.NoError(t, err)
+	require.Len(t, llmReq.Tools, 2)
+
+	outbound, err := NewOutboundTransformer("https://api.openai.com", "test-api-key")
+	require.NoError(t, err)
+	httpReq, err := outbound.TransformRequest(context.Background(), llmReq)
+	require.NoError(t, err)
+
+	var payload struct {
+		Tools []Tool `json:"tools"`
+		Input []Item `json:"input"`
+	}
+	require.NoError(t, json.Unmarshal(httpReq.Body, &payload))
+	require.Len(t, payload.Tools, 1)
+	require.Equal(t, "namespace", payload.Tools[0].Type)
+	require.Equal(t, "multi_agent_v1", payload.Tools[0].Name)
+	require.Len(t, payload.Tools[0].Tools, 1)
+	require.Equal(t, "send_input", payload.Tools[0].Tools[0].Name)
+
+	var searchOutput *Item
+	for i := range payload.Input {
+		if payload.Input[i].Type == "tool_search_output" {
+			searchOutput = &payload.Input[i]
+			break
+		}
+	}
+	require.NotNil(t, searchOutput)
+	require.Len(t, searchOutput.Tools, 1)
+	require.Equal(t, "namespace", searchOutput.Tools[0].Type)
+	require.Equal(t, "multi_agent_v1", searchOutput.Tools[0].Name)
+	require.Len(t, searchOutput.Tools[0].Tools, 1)
+	require.Equal(t, "send_input", searchOutput.Tools[0].Tools[0].Name)
+}
+
 func TestOutboundTransformer_TransformRequest_CombinesNonAdjacentNamespaceMembers(t *testing.T) {
 	llmReq := &llm.Request{Tools: []llm.Tool{
 		{Type: llm.ToolTypeFunction, Function: llm.Function{Name: "functions__one", Namespace: "functions", Parameters: []byte(`{"type":"object"}`)}},

@@ -83,6 +83,84 @@ func TestResponsesToChatTools_NonStreamingRoundTrip(t *testing.T) {
 	require.Equal(t, "collaboration", result.Output[3].Namespace)
 }
 
+func TestResponsesToChat_DeduplicatesEquivalentToolAcrossResponsesSources(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		inputItems string
+	}{
+		{
+			name: "tool search output",
+			inputItems: `{"type":"tool_search_call","execution":"client","call_id":"call_search","arguments":{"query":"agents"}},
+				{"type":"tool_search_output","execution":"client","call_id":"call_search","tools":[
+					{"type":"namespace","name":"multi_agent_v1","tools":[
+						{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"message":{"type":"string"}}}}
+					]}
+				]},`,
+		},
+		{
+			name: "additional tools",
+			inputItems: `{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"multi_agent_v1","tools":[
+					{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"message":{"type":"string"}}}}
+				]}
+			]},`,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			responsesInbound := responsesapi.NewInboundTransformer()
+			llmRequest, err := responsesInbound.TransformRequest(ctx, &httpclient.Request{Body: []byte(`{
+				"model":"gpt-5.5",
+				"input":[` + tt.inputItems + `
+					{"type":"message","role":"user","content":"continue"}
+				],
+				"tools":[{"type":"namespace","name":"multi_agent_v1","tools":[
+					{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"message":{"type":"string"}}}}
+				]}]
+			}`)})
+			require.NoError(t, err)
+			require.Len(t, llmRequest.Tools, 2)
+
+			chatOutbound, err := NewOutboundTransformer("https://chat.example.com", "test-key")
+			require.NoError(t, err)
+			chatRequest, err := chatOutbound.TransformRequest(ctx, llmRequest)
+			require.NoError(t, err)
+
+			var converted Request
+			require.NoError(t, json.Unmarshal(chatRequest.Body, &converted))
+			require.Len(t, converted.Tools, 1)
+			require.Equal(t, "multi_agent_v1__send_input", converted.Tools[0].Function.Name)
+		})
+	}
+}
+
+func TestResponsesToChat_RejectsConflictingToolAcrossResponsesSources(t *testing.T) {
+	ctx := context.Background()
+	responsesInbound := responsesapi.NewInboundTransformer()
+	llmRequest, err := responsesInbound.TransformRequest(ctx, &httpclient.Request{Body: []byte(`{
+		"model":"gpt-5.5",
+		"input":[
+			{"type":"tool_search_call","execution":"client","call_id":"call_search","arguments":{"query":"agents"}},
+			{"type":"tool_search_output","execution":"client","call_id":"call_search","tools":[
+				{"type":"namespace","name":"multi_agent_v1","tools":[
+					{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"prompt":{"type":"string"}}}}
+				]}
+			]},
+			{"type":"message","role":"user","content":"continue"}
+		],
+		"tools":[{"type":"namespace","name":"multi_agent_v1","tools":[
+			{"type":"function","name":"send_input","parameters":{"type":"object","properties":{"message":{"type":"string"}}}}
+		]}]
+	}`)})
+	require.NoError(t, err)
+
+	chatOutbound, err := NewOutboundTransformer("https://chat.example.com", "test-key")
+	require.NoError(t, err)
+	chatRequest, err := chatOutbound.TransformRequest(ctx, llmRequest)
+	require.Nil(t, chatRequest)
+	require.ErrorContains(t, err, `tool_definition_conflict: namespace multi_agent_v1.send_input has multiple different definitions`)
+}
+
 func TestResponsesToChatTools_NamespaceCustomToolRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	responsesInbound := responsesapi.NewInboundTransformer()
