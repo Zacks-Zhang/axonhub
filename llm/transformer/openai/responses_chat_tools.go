@@ -87,6 +87,7 @@ var chatFunctionNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
 // newResponsesChatToolAdapter indexes existing names and definitions before conversion.
 func newResponsesChatToolAdapter(tools []llm.Tool) *responsesChatToolAdapter {
+	tools = selectLatestPromotedCustomTools(tools)
 	a := &responsesChatToolAdapter{
 		names:                 newResponsesChatToolNameAllocator(),
 		registry:              newResponsesChatToolMappingRegistry(),
@@ -140,8 +141,51 @@ func newResponsesChatToolAdapter(tools []llm.Tool) *responsesChatToolAdapter {
 	return a
 }
 
+// selectLatestPromotedCustomTools keeps the last definition when the same
+// custom tool is promoted from different position-sensitive Responses items,
+// such as repeated additional_tools or tool_search_output records. Those
+// definitions may evolve as discoverable tool descriptions grow. A conflict
+// within the same raw declaration remains visible to strict validation.
+func selectLatestPromotedCustomTools(tools []llm.Tool) []llm.Tool {
+	lastByIdentity := make(map[toolIdentity]int)
+	keep := make([]bool, len(tools))
+	for i := range keep {
+		keep[i] = true
+	}
+	selected := false
+	for i, tool := range tools {
+		if tool.Type != llm.ToolTypeResponsesCustomTool || tool.ResponseCustomTool == nil || tool.ResponseCustomTool.Name == "" {
+			continue
+		}
+		identity := customToolIdentity(tool.ResponseCustomTool.Name, tool.ResponseCustomTool.Namespace)
+		if previous, ok := lastByIdentity[identity]; ok &&
+			isPromotedResponsesTool(tools[previous]) && isPromotedResponsesTool(tool) &&
+			tools[previous].ResponsesRawID != tool.ResponsesRawID {
+			keep[previous] = false
+			selected = true
+		}
+		lastByIdentity[identity] = i
+	}
+	if !selected {
+		return tools
+	}
+
+	result := make([]llm.Tool, 0, len(tools))
+	for i, tool := range tools {
+		if keep[i] {
+			result = append(result, tool)
+		}
+	}
+	return result
+}
+
+func isPromotedResponsesTool(tool llm.Tool) bool {
+	return tool.ResponsesOrigin != "" && tool.ResponsesRawID != ""
+}
+
 // convertTools translates callable Responses primitives into Chat function definitions.
 func (a *responsesChatToolAdapter) convertTools(tools []llm.Tool) []Tool {
+	tools = selectLatestPromotedCustomTools(tools)
 	result := make([]Tool, 0, len(tools))
 	for _, tool := range tools {
 		switch tool.Type {

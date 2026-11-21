@@ -161,6 +161,41 @@ func TestResponsesToChat_RejectsConflictingToolAcrossResponsesSources(t *testing
 	require.ErrorContains(t, err, `tool_definition_conflict: namespace multi_agent_v1.send_input has multiple different definitions`)
 }
 
+func TestResponsesToChat_UsesLatestPromotedCustomToolDefinition(t *testing.T) {
+	ctx := context.Background()
+	responsesInbound := responsesapi.NewInboundTransformer()
+	llmRequest, err := responsesInbound.TransformRequest(ctx, &httpclient.Request{Body: []byte(`{
+		"model":"gpt-5.5",
+		"input":[
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"functions","tools":[
+					{"type":"custom","name":"exec","description":"first definition"}
+				]}
+			]},
+			{"type":"message","role":"user","content":"continue"},
+			{"type":"additional_tools","role":"developer","tools":[
+				{"type":"namespace","name":"functions","tools":[
+					{"type":"custom","name":"exec","description":"second definition"}
+				]}
+			]}
+		]
+	}`)})
+	require.NoError(t, err)
+	require.Len(t, llmRequest.Tools, 2)
+
+	chatOutbound, err := NewOutboundTransformer("https://chat.example.com", "test-key")
+	require.NoError(t, err)
+	chatRequest, err := chatOutbound.TransformRequest(ctx, llmRequest)
+	require.NoError(t, err)
+
+	var converted Request
+	require.NoError(t, json.Unmarshal(chatRequest.Body, &converted))
+	require.Len(t, converted.Tools, 1)
+	require.Equal(t, "functions__exec", converted.Tools[0].Function.Name)
+	require.Contains(t, converted.Tools[0].Function.Description, "second definition")
+	require.NotContains(t, converted.Tools[0].Function.Description, "first definition")
+}
+
 func TestResponsesToChatTools_NamespaceCustomToolRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	responsesInbound := responsesapi.NewInboundTransformer()

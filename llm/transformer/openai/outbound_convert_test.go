@@ -847,6 +847,45 @@ func TestResponsesChatToolAdapter_RejectsConflictingCustomDefinition(t *testing.
 	require.ErrorContains(t, err, "tool_definition_conflict: custom functions.exec has multiple different definitions")
 }
 
+func TestResponsesChatToolAdapter_UsesLatestPromotedCustomDefinition(t *testing.T) {
+	request := &llm.Request{Tools: []llm.Tool{
+		{
+			Type:               llm.ToolTypeResponsesCustomTool,
+			ResponseCustomTool: &llm.ResponseCustomTool{Name: "exec", Namespace: "functions", Description: "first definition"},
+			ResponsesOrigin:    "additional_tools", ResponsesRawID: "input:1:0",
+		},
+		{
+			Type:               llm.ToolTypeResponsesCustomTool,
+			ResponseCustomTool: &llm.ResponseCustomTool{Name: "exec", Namespace: "functions", Description: "second definition"},
+			ResponsesOrigin:    "additional_tools", ResponsesRawID: "input:26:0",
+		},
+	}}
+
+	chatRequest, _, err := requestFromLLMWithResponsesToolAdapter(request, ReasoningFieldNone)
+	require.NoError(t, err)
+	require.Len(t, chatRequest.Tools, 1)
+	require.Equal(t, "functions__exec", chatRequest.Tools[0].Function.Name)
+	require.Contains(t, chatRequest.Tools[0].Function.Description, "second definition")
+	require.NotContains(t, chatRequest.Tools[0].Function.Description, "first definition")
+}
+
+func TestResponsesChatToolAdapter_RejectsConflictingCustomDefinitionFromSameRawDeclaration(t *testing.T) {
+	request := &llm.Request{Tools: []llm.Tool{
+		{
+			Type:               llm.ToolTypeResponsesCustomTool,
+			ResponseCustomTool: &llm.ResponseCustomTool{Name: "exec", Namespace: "functions", Description: "first definition"},
+			ResponsesOrigin:    "additional_tools", ResponsesRawID: "input:1:0",
+		},
+		{
+			Type:               llm.ToolTypeResponsesCustomTool,
+			ResponseCustomTool: &llm.ResponseCustomTool{Name: "exec", Namespace: "functions", Description: "second definition"},
+			ResponsesOrigin:    "additional_tools", ResponsesRawID: "input:1:0",
+		},
+	}}
+	_, _, err := requestFromLLMWithResponsesToolAdapter(request, ReasoningFieldNone)
+	require.ErrorContains(t, err, "tool_definition_conflict: custom functions.exec has multiple different definitions")
+}
+
 func TestResponsesChatToolAdapter_RejectsConflictingNamespaceFunctionDefinition(t *testing.T) {
 	tests := []struct {
 		name  string
