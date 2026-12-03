@@ -29,6 +29,11 @@ const (
 	responsesChatCustomToolHistoryFallbackName    = "axonhub_custom_tool_history"
 	responsesChatToolSearchHistoryFallbackName    = "axonhub_tool_search_history"
 	responsesChatNamespaceToolHistoryFallbackName = "axonhub_namespace_tool_history"
+
+	// Some Chat providers rewrite an unnamespaced custom tool into a generated
+	// alias (for example, "exec" becomes "exec-gen"). Treat the suffix as an
+	// alias only when it resolves to one active custom tool.
+	responsesChatGeneratedToolAliasSuffix = "-gen"
 )
 
 // HasResponsesChatToolMappings reports whether request metadata carries the
@@ -474,6 +479,8 @@ func (a *responsesChatToolAdapter) convertMessage(message llm.Message, reasoning
 					name = mapping.ChatName
 				}
 			} else if mapping, ok := a.findClientHistoryMapping(name); ok {
+				name = mapping.ChatName
+			} else if mapping, ok := resolveGeneratedCustomToolAlias(a.mappings(), name); ok {
 				name = mapping.ChatName
 			}
 			convertedCall := ToolCallFromLLM(call)
@@ -1168,7 +1175,43 @@ func resolveResponsesChatToolMapping(
 	if fallbackN == 1 {
 		return fallback, true
 	}
+	if mapping, ok := resolveGeneratedCustomToolAlias(mappings, name); ok {
+		return mapping, true
+	}
 	return responsesChatToolMapping{}, false
+}
+
+// resolveGeneratedCustomToolAlias recovers the custom tool behind a generated
+// Chat name. Providers may emit "<member>-gen" for a custom tool declared as
+// "namespace.member"; only an unambiguous active custom tool is accepted, so
+// unknown or colliding names still pass through unchanged.
+func resolveGeneratedCustomToolAlias(
+	mappings map[string]responsesChatToolMapping,
+	name string,
+) (responsesChatToolMapping, bool) {
+	base, ok := strings.CutSuffix(name, responsesChatGeneratedToolAliasSuffix)
+	if !ok || base == "" {
+		return responsesChatToolMapping{}, false
+	}
+
+	var (
+		match     responsesChatToolMapping
+		matchName string
+	)
+	for chatName, mapping := range mappings {
+		if mapping.HistoryOnly || mapping.Kind != responsesChatToolCustom {
+			continue
+		}
+		if mapping.Name != base && mapping.ChatName != base {
+			continue
+		}
+		if matchName != "" && matchName != chatName {
+			return responsesChatToolMapping{}, false
+		}
+		match = mapping
+		matchName = chatName
+	}
+	return match, matchName != ""
 }
 
 // catalog returns the sorted callable Chat tool names used to recognize name fragments.

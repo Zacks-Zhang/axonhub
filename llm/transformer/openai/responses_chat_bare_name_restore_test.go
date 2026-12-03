@@ -13,12 +13,12 @@ import (
 	responsesapi "github.com/looplj/axonhub/llm/transformer/openai/responses"
 )
 
-// Models frequently echo the bare member name ("exec") instead of the emitted
-// Chat name ("functions__exec"). Restoration must still produce a
-// custom_tool_call; otherwise the client sees a function_call it cannot route
-// and aborts it.
+// Models frequently echo the bare member name ("exec"), or a provider-generated
+// alias such as "exec-gen", instead of the emitted Chat name
+// ("functions__exec"). Restoration must still produce a custom_tool_call;
+// otherwise the client sees a function_call it cannot route and aborts it.
 func TestResponsesToChatTools_BareMemberNameRestoresCustomToolCall(t *testing.T) {
-	for _, echoed := range []string{"functions__exec", "exec"} {
+	for _, echoed := range []string{"functions__exec", "exec", "exec-gen"} {
 		t.Run("echoed_"+echoed, func(t *testing.T) {
 			ctx := context.Background()
 			responsesInbound := responsesapi.NewInboundTransformer()
