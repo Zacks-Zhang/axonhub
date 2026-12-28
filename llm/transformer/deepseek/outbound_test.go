@@ -200,6 +200,75 @@ func TestOutboundTransformer_TransformRequest_Thinking(t *testing.T) {
 	}
 }
 
+func TestOutboundTransformer_TransformRequest_MaxTokens(t *testing.T) {
+	config := &Config{
+		BaseURL:        "https://api.deepseek.com/v1",
+		APIKeyProvider: auth.NewStaticKeyProvider("test-api-key"),
+	}
+
+	transformer, err := NewOutboundTransformerWithConfig(config)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name                string
+		maxTokens           *int64
+		maxCompletionTokens *int64
+		expectedMaxTokens   *int64
+	}{
+		{
+			name:                "maps max_completion_tokens to max_tokens",
+			maxCompletionTokens: lo.ToPtr(int64(128000)),
+			expectedMaxTokens:   lo.ToPtr(int64(128000)),
+		},
+		{
+			name:              "preserves explicit max_tokens",
+			maxTokens:         lo.ToPtr(int64(393216)),
+			expectedMaxTokens: lo.ToPtr(int64(393216)),
+		},
+		{
+			name:                "prefers max_tokens when both are set",
+			maxTokens:           lo.ToPtr(int64(65536)),
+			maxCompletionTokens: lo.ToPtr(int64(128000)),
+			expectedMaxTokens:   lo.ToPtr(int64(65536)),
+		},
+		{
+			name: "leaves both unset",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := &llm.Request{
+				Model:               "deepseek-flash",
+				ReasoningEffort:     "medium",
+				MaxTokens:           tt.maxTokens,
+				MaxCompletionTokens: tt.maxCompletionTokens,
+				Messages: []llm.Message{
+					{
+						Role: "user",
+						Content: llm.MessageContent{
+							Content: lo.ToPtr("Hello"),
+						},
+					},
+				},
+			}
+
+			got, err := transformer.TransformRequest(context.Background(), request)
+			require.NoError(t, err)
+			require.NotNil(t, got)
+
+			var rawBody map[string]any
+			require.NoError(t, json.Unmarshal(got.Body, &rawBody))
+			assert.NotContains(t, rawBody, "max_completion_tokens")
+
+			var dsReq Request
+			require.NoError(t, json.Unmarshal(got.Body, &dsReq))
+			assert.Equal(t, tt.expectedMaxTokens, dsReq.MaxTokens)
+			assert.Nil(t, dsReq.MaxCompletionTokens)
+		})
+	}
+}
+
 func TestOutboundTransformer_TransformRequest_URL(t *testing.T) {
 	tests := []struct {
 		name        string

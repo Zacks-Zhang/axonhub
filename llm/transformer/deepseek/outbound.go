@@ -113,6 +113,17 @@ func (t *OutboundTransformer) TransformRequest(
 		return nil, err
 	}
 
+	// DeepSeek Chat Completions only accepts max_tokens. OpenAI-compatible
+	// clients commonly send max_completion_tokens, so translate it before
+	// marshaling; an explicit max_tokens value takes precedence.
+	if oaiReq.MaxCompletionTokens != nil {
+		if oaiReq.MaxTokens == nil {
+			oaiReq.MaxTokens = oaiReq.MaxCompletionTokens
+		}
+
+		oaiReq.MaxCompletionTokens = nil
+	}
+
 	if oaiReq.ResponseFormat != nil && oaiReq.ResponseFormat.Type == "json_schema" {
 		oaiReq.ResponseFormat.Type = "json_object"
 		oaiReq.ResponseFormat.JSONSchema = nil
