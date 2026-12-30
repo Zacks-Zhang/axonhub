@@ -6,8 +6,11 @@ import (
 )
 
 var (
-	_ transformer.Inbound  = &PersistentInboundTransformer{}
-	_ transformer.Outbound = &PersistentOutboundTransformer{}
+	_ transformer.Inbound             = &PersistentInboundTransformer{}
+	_ transformer.Outbound            = &PersistentOutboundTransformer{}
+	_ pipeline.Retryable              = &PersistentOutboundTransformer{}
+	_ pipeline.ChannelRetryable       = &PersistentOutboundTransformer{}
+	_ pipeline.ChannelSwitchPreferred = &PersistentOutboundTransformer{}
 )
 
 // NewPersistentTransformers creates enhanced persistent transformers with pre-constructed state.

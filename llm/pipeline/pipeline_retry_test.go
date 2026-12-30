@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/require"
@@ -64,6 +65,7 @@ type mockOutbound struct {
 	nextChannel           func(context.Context) error
 	canRetry              func(error) bool
 	prepareForRetry       func(context.Context) error
+	preferChannelSwitch   func(error) bool
 	transformRequest      func(context.Context, *llm.Request) (*httpclient.Request, error)
 	transformResponse     func(context.Context, *httpclient.Response) (*llm.Response, error)
 	transformStream       func(context.Context, *httpclient.Request, streams.Stream[*httpclient.StreamEvent]) (streams.Stream[*llm.Response], error)
@@ -134,6 +136,14 @@ func (m *mockOutbound) PrepareForRetry(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (m *mockOutbound) PreferChannelSwitch(err error) bool {
+	if m.preferChannelSwitch != nil {
+		return m.preferChannelSwitch(err)
+	}
+
+	return false
 }
 
 type mockExecutor struct {
@@ -393,6 +403,295 @@ func TestPipeline_Process_RetryLogic(t *testing.T) {
 		require.Error(t, err)
 		require.Nil(t, res)
 		require.Equal(t, 4, execCalls)
+	})
+}
+
+func TestPipeline_Process_PreferChannelSwitch(t *testing.T) {
+	ctx := context.Background()
+	inbound := &mockInbound{}
+
+	t.Run("switches channel before same-channel retry", func(t *testing.T) {
+		execCalls := 0
+		executor := &mockExecutor{
+			do: func(ctx context.Context, req *httpclient.Request) (*httpclient.Response, error) {
+				execCalls++
+				if execCalls == 1 {
+					return nil, errors.New("rate limited")
+				}
+
+				return &httpclient.Response{}, nil
+			},
+		}
+
+		prepareCalls, switchCalls := 0, 0
+		outbound := &mockOutbound{
+			canRetry: func(error) bool { return true },
+			prepareForRetry: func(context.Context) error {
+				prepareCalls++
+				return nil
+			},
+			hasMoreChannels:     func() bool { return true },
+			nextChannel:         func(context.Context) error { switchCalls++; return nil },
+			preferChannelSwitch: func(error) bool { return true },
+		}
+
+		p := &pipeline{
+			Executor:              executor,
+			Inbound:               inbound,
+			Outbound:              outbound,
+			maxChannelRetries:     1,
+			maxSameChannelRetries: 2,
+		}
+
+		res, err := p.Process(ctx, &httpclient.Request{})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, 2, execCalls)
+		require.Equal(t, 1, switchCalls)
+		require.Zero(t, prepareCalls)
+	})
+
+	t.Run("falls back to same-channel retry when no more channels exist", func(t *testing.T) {
+		execCalls := 0
+		executor := &mockExecutor{
+			do: func(ctx context.Context, req *httpclient.Request) (*httpclient.Response, error) {
+				execCalls++
+				if execCalls == 1 {
+					return nil, errors.New("rate limited")
+				}
+
+				return &httpclient.Response{}, nil
+			},
+		}
+
+		prepareCalls := 0
+		outbound := &mockOutbound{
+			canRetry: func(error) bool { return true },
+			prepareForRetry: func(context.Context) error {
+				prepareCalls++
+				return nil
+			},
+			hasMoreChannels:     func() bool { return false },
+			preferChannelSwitch: func(error) bool { return true },
+		}
+
+		p := &pipeline{
+			Executor:              executor,
+			Inbound:               inbound,
+			Outbound:              outbound,
+			maxChannelRetries:     1,
+			maxSameChannelRetries: 2,
+		}
+
+		res, err := p.Process(ctx, &httpclient.Request{})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, 2, execCalls)
+		require.Equal(t, 1, prepareCalls)
+	})
+
+	t.Run("falls back to same-channel retry when channel switch budget is exhausted", func(t *testing.T) {
+		execCalls := 0
+		executor := &mockExecutor{
+			do: func(ctx context.Context, req *httpclient.Request) (*httpclient.Response, error) {
+				execCalls++
+				if execCalls == 1 {
+					return nil, errors.New("rate limited")
+				}
+
+				return &httpclient.Response{}, nil
+			},
+		}
+
+		prepareCalls, switchCalls := 0, 0
+		outbound := &mockOutbound{
+			canRetry: func(error) bool { return true },
+			prepareForRetry: func(context.Context) error {
+				prepareCalls++
+				return nil
+			},
+			hasMoreChannels:     func() bool { return true },
+			nextChannel:         func(context.Context) error { switchCalls++; return nil },
+			preferChannelSwitch: func(error) bool { return true },
+		}
+
+		p := &pipeline{
+			Executor:              executor,
+			Inbound:               inbound,
+			Outbound:              outbound,
+			maxChannelRetries:     0,
+			maxSameChannelRetries: 1,
+		}
+
+		res, err := p.Process(ctx, &httpclient.Request{})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, 2, execCalls)
+		require.Equal(t, 1, prepareCalls)
+		require.Zero(t, switchCalls)
+	})
+
+	t.Run("falls back to same-channel retry when channel switch fails", func(t *testing.T) {
+		execCalls := 0
+		executor := &mockExecutor{
+			do: func(ctx context.Context, req *httpclient.Request) (*httpclient.Response, error) {
+				execCalls++
+				if execCalls == 1 {
+					return nil, errors.New("rate limited")
+				}
+
+				return &httpclient.Response{}, nil
+			},
+		}
+
+		prepareCalls, switchCalls := 0, 0
+		outbound := &mockOutbound{
+			canRetry: func(error) bool { return true },
+			prepareForRetry: func(context.Context) error {
+				prepareCalls++
+				return nil
+			},
+			hasMoreChannels: func() bool { return true },
+			nextChannel: func(context.Context) error {
+				switchCalls++
+				return errors.New("switch failed")
+			},
+			preferChannelSwitch: func(error) bool { return true },
+		}
+
+		p := &pipeline{
+			Executor:              executor,
+			Inbound:               inbound,
+			Outbound:              outbound,
+			maxChannelRetries:     1,
+			maxSameChannelRetries: 1,
+		}
+
+		res, err := p.Process(ctx, &httpclient.Request{})
+		require.NoError(t, err)
+		require.NotNil(t, res)
+		require.Equal(t, 2, execCalls)
+		require.Equal(t, 1, switchCalls)
+		require.Equal(t, 1, prepareCalls)
+	})
+}
+
+func TestPipeline_RetryDelayForAttempt_429(t *testing.T) {
+	tests := []struct {
+		name              string
+		retryAfter        string
+		globalDelay       time.Duration
+		wantSameChannel   time.Duration
+		wantChannelSwitch time.Duration
+	}{
+		{
+			name:              "uses Retry-After when longer than global delay",
+			retryAfter:        "60",
+			globalDelay:       10 * time.Second,
+			wantSameChannel:   60 * time.Second,
+			wantChannelSwitch: 10 * time.Second,
+		},
+		{
+			name:              "uses global delay when Retry-After is shorter",
+			retryAfter:        "1",
+			globalDelay:       10 * time.Second,
+			wantSameChannel:   10 * time.Second,
+			wantChannelSwitch: 10 * time.Second,
+		},
+		{
+			name:              "uses default Retry-After when header is missing",
+			retryAfter:        "",
+			globalDelay:       10 * time.Second,
+			wantSameChannel:   60 * time.Second,
+			wantChannelSwitch: 10 * time.Second,
+		},
+		{
+			name:              "uses global delay when Retry-After is zero",
+			retryAfter:        "0",
+			globalDelay:       10 * time.Second,
+			wantSameChannel:   10 * time.Second,
+			wantChannelSwitch: 10 * time.Second,
+		},
+		{
+			name:              "does not apply previous channel Retry-After to channel switch",
+			retryAfter:        "60",
+			globalDelay:       2 * time.Second,
+			wantSameChannel:   60 * time.Second,
+			wantChannelSwitch: 2 * time.Second,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			headers := http.Header{}
+			if tt.retryAfter != "" {
+				headers.Set("Retry-After", tt.retryAfter)
+			}
+
+			outbound := &mockOutbound{
+				transformError: func(_ context.Context, httpErr *httpclient.Error) *llm.ResponseError {
+					return &llm.ResponseError{StatusCode: httpErr.StatusCode}
+				},
+			}
+			p := &pipeline{Outbound: outbound, retryDelay: tt.globalDelay}
+			err := p.transformHTTPError(context.Background(), &httpclient.Error{
+				StatusCode: http.StatusTooManyRequests,
+				Headers:    headers,
+			})
+
+			require.Equal(t, tt.wantSameChannel, p.retryDelayForAttempt(err, true))
+			require.Equal(t, tt.wantChannelSwitch, p.retryDelayForAttempt(err, false))
+		})
+	}
+}
+
+func TestRetryAfterFromError(t *testing.T) {
+	t.Run("preserves explicit zero Retry-After", func(t *testing.T) {
+		outbound := &mockOutbound{
+			transformError: func(_ context.Context, httpErr *httpclient.Error) *llm.ResponseError {
+				return &llm.ResponseError{StatusCode: httpErr.StatusCode}
+			},
+		}
+		p := &pipeline{Outbound: outbound}
+		err := p.transformHTTPError(context.Background(), &httpclient.Error{
+			StatusCode: http.StatusTooManyRequests,
+			Headers:    http.Header{"Retry-After": []string{"0"}},
+		})
+
+		retryAfter, ok := retryAfterFromError(err)
+		require.True(t, ok)
+		require.Zero(t, retryAfter)
+	})
+
+	t.Run("falls back to default delay for classified 429 without headers", func(t *testing.T) {
+		retryAfter, ok := retryAfterFromError(&llm.ResponseError{StatusCode: http.StatusTooManyRequests})
+		require.True(t, ok)
+		require.Equal(t, httpclient.DefaultRetryAfterSeconds*time.Second, retryAfter)
+	})
+}
+
+func TestWaitForRetry(t *testing.T) {
+	t.Run("waits for configured delay", func(t *testing.T) {
+		require.True(t, waitForRetry(context.Background(), 5*time.Millisecond))
+	})
+
+	t.Run("does not wait past context deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+
+		start := time.Now()
+		require.False(t, waitForRetry(ctx, time.Second))
+		require.Less(t, time.Since(start), 200*time.Millisecond)
+	})
+
+	t.Run("stops waiting when context is canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		timer := time.AfterFunc(10*time.Millisecond, cancel)
+		defer timer.Stop()
+
+		start := time.Now()
+		require.False(t, waitForRetry(ctx, time.Second))
+		require.Less(t, time.Since(start), 500*time.Millisecond)
 	})
 }
 

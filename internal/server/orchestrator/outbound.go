@@ -429,6 +429,7 @@ type PersistentOutboundTransformer struct {
 	wrapped                       transformer.Outbound
 	state                         *PersistenceState
 	outboundLlmRequestMiddlewares []pipeline.OutboundLlmRequestMiddleware
+	retryCurrentModel             bool
 }
 
 func shouldForceStreamingForCandidate(candidate *ChannelModelsCandidate, req *llm.Request) bool {
@@ -777,6 +778,7 @@ func (p *PersistentOutboundTransformer) NextChannel(ctx context.Context) error {
 	// Cancel any in-flight pass-through stream goroutine from the previous attempt
 	// so it exits promptly and releases its upstream HTTP connection.
 	p.resetPassThroughStreamState()
+	p.retryCurrentModel = false
 
 	p.state.CurrentCandidateIndex++
 
@@ -811,6 +813,18 @@ func (p *PersistentOutboundTransformer) NextChannel(ctx context.Context) error {
 	return nil
 }
 
+func isRateLimitError(err error) bool {
+	return httpclient.IsRateLimitErr(err) || ExtractStatusCodeFromError(err) == http.StatusTooManyRequests
+}
+
+// PreferChannelSwitch implements pipeline.ChannelSwitchPreferred.
+// A 429 means the current channel is rate-limited, so switch to a backup channel
+// first. When no backup channel is available, the pipeline falls back to a
+// bounded same-channel retry that waits for Retry-After.
+func (p *PersistentOutboundTransformer) PreferChannelSwitch(err error) bool {
+	return !isChannelQueueError(err) && !isLocalRPMExhaustedError(err) && isRateLimitError(err)
+}
+
 // CanRetry returns true if the current channel can be retried.
 // It implements the pipeline.ChannelRetryable interface, it just check the error is retryable, the
 // pipeline will ensure the maxSameChannelRetries is not exceeded.
@@ -818,6 +832,8 @@ func (p *PersistentOutboundTransformer) CanRetry(err error) bool {
 	if p.state.CurrentCandidate == nil {
 		return false
 	}
+
+	p.retryCurrentModel = false
 
 	if errors.Is(err, errSkipCandidateByCircuitBreaker) {
 		return false
@@ -841,19 +857,21 @@ func (p *PersistentOutboundTransformer) CanRetry(err error) bool {
 		return true
 	}
 
-	// 429 Too Many Requests: always skip same-channel retry.
-	// The upstream is explicitly rate-limiting this channel, so retrying the same
-	// channel would just burn a retry attempt without any chance of success.
-	// Instead, force a channel switch so the next candidate (e.g. a backup channel)
-	// is tried immediately. The load balancer (e.g. ErrorAware strategy) will
-	// deprioritize this channel for subsequent requests and it will naturally
-	// recover as the rate-limit window resets.
-	if httpclient.IsRateLimitErr(err) || ExtractStatusCodeFromError(err) == http.StatusTooManyRequests {
-		log.Debug(context.Background(), "429 rate limit, skipping same-channel retry to switch to next channel",
+	// 429 Too Many Requests: switch to a backup channel first. If no backup
+	// channel is available (or the channel-switch budget is exhausted), retry the
+	// same model on this channel after the pipeline waits for Retry-After.
+	if isRateLimitError(err) {
+		if !isRetryableErrorForChannel(err, p.state.CurrentCandidate.Channel) {
+			return false
+		}
+
+		p.retryCurrentModel = true
+
+		log.Debug(context.Background(), "429 rate limit, allowing same-channel fallback retry",
 			log.Int("channel_id", p.state.CurrentCandidate.Channel.ID),
 		)
 
-		return false
+		return true
 	}
 
 	// if there are more models available in the current candidate, try the next model.
@@ -869,6 +887,9 @@ func (p *PersistentOutboundTransformer) CanRetry(err error) bool {
 // This will reset the request execution for the same channel, so that the same request can be retried.
 // It will try the next model in the same channel if available.
 func (p *PersistentOutboundTransformer) PrepareForRetry(ctx context.Context) error {
+	sameModelRetry := p.retryCurrentModel
+	p.retryCurrentModel = false
+
 	// fork: re-read the channel state so a credential disabled mid-request is
 	// picked up before the next same-channel attempt, and so a channel that has
 	// left service ends the retry instead of burning the remaining budget
@@ -891,7 +912,7 @@ func (p *PersistentOutboundTransformer) PrepareForRetry(ctx context.Context) err
 	p.resetPassThroughStreamState()
 
 	// If there's another model in the list, advance to it.
-	if p.state.CurrentModelIndex+1 < len(candidate.Models) {
+	if !sameModelRetry && p.state.CurrentModelIndex+1 < len(candidate.Models) {
 		// Increase the model index to the next model.
 		p.state.CurrentModelIndex++
 		p.refreshCandidateAPIFormat(ctx, candidate, p.state.CurrentModelIndex, p.state.LlmRequest)

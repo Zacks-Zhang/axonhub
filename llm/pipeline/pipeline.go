@@ -36,6 +36,15 @@ type ChannelRetryable interface {
 	PrepareForRetry(ctx context.Context) error
 }
 
+// ChannelSwitchPreferred is an optional interface for outbound transformers that
+// prefer switching to another channel before retrying the same channel for an
+// error, such as a 429 rate limit.
+type ChannelSwitchPreferred interface {
+	// PreferChannelSwitch returns true when channel switching should be tried
+	// before a same-channel retry for the given error.
+	PreferChannelSwitch(err error) bool
+}
+
 // ChannelCustomizedExecutor interface for channel need custom the process of request.
 // The customized executor will be used to execute the request.
 // e.g. the aws bedrock process need a custom executor to handle the request.
@@ -301,14 +310,47 @@ func (p *pipeline) Process(ctx context.Context, request *httpclient.Request) (*R
 
 		// Determine retry strategy
 		canRetry := false
+		sameChannelRetry := false
 		timeoutRetry := isResponseTimeoutError(lastErr)
 
-		// 1. Try same-channel retry first if supported
-		if !timeoutRetry {
+		var (
+			retryable        Retryable
+			canSwitchChannel bool
+		)
+		if candidate, ok := p.Outbound.(Retryable); ok &&
+			channelSwitches < p.maxChannelRetries &&
+			candidate.HasMoreChannels() {
+			retryable = candidate
+			canSwitchChannel = true
+		}
+
+		// 1. Prefer channel switching for errors that explicitly request it, such
+		// as 429 rate limits, while a backup channel and switch budget remain.
+		if !timeoutRetry && canSwitchChannel {
+			if switcher, ok := p.Outbound.(ChannelSwitchPreferred); ok && switcher.PreferChannelSwitch(lastErr) {
+				if err := retryable.NextChannel(ctx); err == nil {
+					channelSwitches++
+					sameChannelRetries = 0 // Reset same-channel attempts for new channel
+					canRetry = true
+
+					slog.DebugContext(ctx, "switched to next channel",
+						slog.Int("channel_switch_attempt", channelSwitches),
+						slog.Int("max_channel_retries", p.maxChannelRetries),
+					)
+				} else {
+					slog.WarnContext(ctx, "failed to switch to next channel", slog.Any("error", err))
+					canSwitchChannel = false
+				}
+			}
+		}
+
+		// 2. Try same-channel retry if no channel switch was preferred or performed.
+		if !canRetry && !timeoutRetry {
 			if channelRetryable, ok := p.Outbound.(ChannelRetryable); ok {
 				if sameChannelRetries < p.getMaxSameChannelRetries() && channelRetryable.CanRetry(lastErr) {
 					if err := channelRetryable.PrepareForRetry(ctx); err == nil {
 						sameChannelRetries++
+						sameChannelRetry = true
 						canRetry = true
 
 						slog.DebugContext(ctx, "retrying same channel",
@@ -322,23 +364,19 @@ func (p *pipeline) Process(ctx context.Context, request *httpclient.Request) (*R
 			}
 		}
 
-		// 2. If same-channel retry not possible/exhausted, try channel switching
-		if !canRetry {
-			if retryable, ok := p.Outbound.(Retryable); ok {
-				if channelSwitches < p.maxChannelRetries && retryable.HasMoreChannels() {
-					if err := retryable.NextChannel(ctx); err == nil {
-						channelSwitches++
-						sameChannelRetries = 0 // Reset same-channel attempts for new channel
-						canRetry = true
+		// 3. If same-channel retry is not possible or exhausted, try channel switching.
+		if !canRetry && canSwitchChannel {
+			if err := retryable.NextChannel(ctx); err == nil {
+				channelSwitches++
+				sameChannelRetries = 0 // Reset same-channel attempts for new channel
+				canRetry = true
 
-						slog.DebugContext(ctx, "switched to next channel",
-							slog.Int("channel_switch_attempt", channelSwitches),
-							slog.Int("max_channel_retries", p.maxChannelRetries),
-						)
-					} else {
-						slog.WarnContext(ctx, "failed to switch to next channel", slog.Any("error", err))
-					}
-				}
+				slog.DebugContext(ctx, "switched to next channel",
+					slog.Int("channel_switch_attempt", channelSwitches),
+					slog.Int("max_channel_retries", p.maxChannelRetries),
+				)
+			} else {
+				slog.WarnContext(ctx, "failed to switch to next channel", slog.Any("error", err))
 			}
 		}
 
@@ -347,15 +385,20 @@ func (p *pipeline) Process(ctx context.Context, request *httpclient.Request) (*R
 			break
 		}
 
-		// Add retry delay if configured
-		if p.retryDelay > 0 {
-			time.Sleep(p.retryDelay)
+		retryDelay := p.retryDelayForAttempt(lastErr, sameChannelRetry)
+		if retryDelay > 0 && !waitForRetry(ctx, retryDelay) {
+			slog.DebugContext(ctx, "retry wait canceled or exceeds context deadline",
+				slog.Duration("retry_delay", retryDelay),
+			)
+
+			return nil, lastErr
 		}
 
 		slog.WarnContext(ctx, "request process failed, retrying...",
 			slog.Any("error", lastErr),
 			slog.Int("channel_switches", channelSwitches),
 			slog.Int("same_channel_retries", sameChannelRetries),
+			slog.Duration("retry_delay", retryDelay),
 		)
 	}
 

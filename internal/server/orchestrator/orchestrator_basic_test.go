@@ -954,6 +954,95 @@ func TestChatCompletionOrchestrator_Process_SameChannelRetryNextModel(t *testing
 	require.Len(t, executions, 2)
 }
 
+func TestChatCompletionOrchestrator_Process_SameChannelRetry429(t *testing.T) {
+	ctx := authz.WithTestBypass(context.Background())
+
+	client := enttest.NewEntClient(t, "sqlite3", "file:ent?mode=memory&_fk=0")
+	defer client.Close()
+
+	ctx = ent.NewContext(ctx, client)
+
+	project := createTestProject(t, ctx, client)
+	ch := createTestChannel(t, ctx, client)
+	channelService, requestService, systemService, usageLogService := setupTestServices(t, client)
+
+	err := systemService.SetRetryPolicy(ctx, &biz.RetryPolicy{
+		Enabled:                 true,
+		MaxChannelRetries:       1,
+		MaxSingleChannelRetries: 1,
+		RetryDelayMs:            0,
+		LoadBalancerStrategy:    "adaptive",
+	})
+	require.NoError(t, err)
+
+	executor := &sequenceExecutor{
+		steps: []executorStep{
+			{
+				err: &httpclient.Error{
+					StatusCode: http.StatusTooManyRequests,
+					Status:     http.StatusText(http.StatusTooManyRequests),
+					Headers:    http.Header{"Retry-After": []string{"0"}},
+					Body:       []byte(`{"error":{"message":"rate limited","type":"rate_limit_error","code":"429"}}`),
+				},
+			},
+			{
+				resp: &httpclient.Response{
+					StatusCode: http.StatusOK,
+					Body:       buildMockOpenAIResponse("chatcmpl-429-retry", "gpt-4", "Recovered", 10, 20),
+					Headers:    http.Header{"Content-Type": []string{"application/json"}},
+				},
+			},
+		},
+	}
+
+	outbound, err := openai.NewOutboundTransformer(ch.BaseURL, ch.Credentials.APIKey)
+	require.NoError(t, err)
+
+	channelSelector := &staticChannelSelector{
+		candidates: []*ChannelModelsCandidate{
+			{
+				Channel:  &biz.Channel{Channel: ch, Outbound: outbound},
+				Priority: 0,
+				Models:   []biz.ChannelModelEntry{{RequestModel: "gpt-4", ActualModel: "gpt-4"}},
+			},
+		},
+	}
+
+	orchestrator := &ChatCompletionOrchestrator{
+		channelSelector:       channelSelector,
+		Inbound:               openai.NewInboundTransformer(),
+		RequestService:        requestService,
+		ChannelService:        channelService,
+		PromptProvider:        &stubPromptProvider{},
+		SystemService:         systemService,
+		UsageLogService:       usageLogService,
+		PipelineFactory:       pipeline.NewFactory(executor),
+		ModelMapper:           NewModelMapper(),
+		channelLimiterManager: NewChannelLimiterManager(),
+		Middlewares: []pipeline.Middleware{
+			stream.EnsureUsage(),
+		},
+	}
+
+	httpRequest := buildTestRequest("gpt-4", "Hello!", false)
+	ctx = contexts.WithProjectID(ctx, project.ID)
+
+	result, err := orchestrator.Process(ctx, httpRequest)
+	require.NoError(t, err)
+	require.NotNil(t, result.ChatCompletion)
+	require.Len(t, executor.requests, 2)
+
+	for _, request := range executor.requests {
+		var body map[string]any
+		require.NoError(t, json.Unmarshal(request.Body, &body))
+		require.Equal(t, "gpt-4", body["model"])
+	}
+
+	executions, err := client.RequestExecution.Query().All(ctx)
+	require.NoError(t, err)
+	require.Len(t, executions, 2)
+}
+
 func TestChatCompletionOrchestrator_Process_StickyChannelRetryBudget(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
